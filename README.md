@@ -2,6 +2,11 @@
 
 HowlBot is an event-driven Discord operations bot and external HowlFrame dogfooding application. Discord users may propose actions, but trusted identity evidence and deterministic HowlFrame policy decide what the system is authorized to do.
 
+## Project planning
+
+The root `.howlproject` marker identifies the canonical HowlBot plan in the
+Howl workspace. Application and operator documentation remains here.
+
 ## Architecture
 
 ```
