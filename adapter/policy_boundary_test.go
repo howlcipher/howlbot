@@ -88,8 +88,11 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 		o.mu.Unlock()
 		return nil, fmt.Errorf("offline test refused unexpected request %s %s", req.Method, req.URL)
 	}
+	// Every callback attempt counts as a reply before the body is decoded, so an
+	// unreadable or invalid body can neither hide a second callback nor pass.
 	raw, err := io.ReadAll(req.Body)
 	if err != nil {
+		o.recordBad("unreadable callback body: " + err.Error())
 		return nil, err
 	}
 	var body struct {
@@ -99,6 +102,7 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
+		o.recordBad("undecodable callback body: " + err.Error())
 		return nil, err
 	}
 	o.mu.Lock()
@@ -115,6 +119,15 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 		Header:     make(http.Header),
 		Request:    req,
 	}, nil
+}
+
+// recordBad counts a callback whose body could not be read or decoded as an
+// (empty) reply and as a failure.
+func (o *offlineSession) recordBad(why string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.replies = append(o.replies, "")
+	o.strays = append(o.strays, why)
 }
 
 func (o *offlineSession) count() int {
@@ -274,7 +287,7 @@ func (r *boundaryRun) evaluator(kind string) string {
 		log := shellQuote(r.argvLog())
 		// One "CALL <argc>" line per invocation, then argc argument lines, so a call
 		// with no arguments is still counted.
-		body = fmt.Sprintf("printf 'CALL %%s\\n' \"$#\" >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n",
+		body = fmt.Sprintf("set -e\nprintf 'CALL %%s\\n' \"$#\" >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n",
 			log, log, shellQuote(r.howlframe))
 	default:
 		r.t.Fatalf("unknown evaluator kind %q", kind)
@@ -414,9 +427,10 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	return reply
 }
 
-// requirePendingCreatedAt asserts the run's pending request (r.pendingID) is
-// still stored, not held by a reservation, and keeps its original creation time.
-func requirePendingCreatedAt(want time.Time) func(r *boundaryRun) {
+// requirePendingIntact asserts the run's pending request (r.pendingID) is still
+// stored, not held by a reservation, and unchanged: same requester, same command,
+// original creation time.
+func requirePendingIntact(requester, command string, created time.Time) func(r *boundaryRun) {
 	return func(r *boundaryRun) {
 		r.t.Helper()
 		a := r.bot.approvals
@@ -426,8 +440,9 @@ func requirePendingCreatedAt(want time.Time) func(r *boundaryRun) {
 		if !ok {
 			r.t.Fatalf("pending request %q was lost after the failed evaluation", r.pendingID)
 		}
-		if !req.created.Equal(want) {
-			r.t.Fatalf("pending request %q created = %v, want original %v", r.pendingID, req.created, want)
+		if req.requester != requester || req.command != command || !req.created.Equal(created) {
+			r.t.Fatalf("pending request %q changed: requester=%q command=%q created=%v, want requester=%q command=%q created=%v",
+				r.pendingID, req.requester, req.command, req.created, requester, command, created)
 		}
 		if req.reservation != nil {
 			r.t.Fatalf("pending request %q is still reserved after the failed evaluation", r.pendingID)
@@ -554,7 +569,11 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 		{"refuse: a failed evaluator leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
-				wantReply: []string{"Internal Error: Policy evaluation failed."}},
+				wantReply: []string{"Internal Error: Policy evaluation failed."},
+				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+			// The original requester is still refused before a different administrator succeeds.
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"you cannot approve your own request"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 			// README.md:53 "only once": the successful retry consumed the approval.
@@ -565,7 +584,11 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 		{"refuse: a malformed evaluator result leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "malformed",
-				wantReply: []string{"Internal Error: Invalid policy decision format."}},
+				wantReply: []string{"Internal Error: Invalid policy decision format."},
+				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+			// The original requester is still refused before a different administrator succeeds.
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"you cannot approve your own request"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 			// README.md:53 "only once": the successful retry consumed the approval.
@@ -580,7 +603,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				advance:   23*time.Hour + 50*time.Minute,
 				wantReply: []string{"Internal Error: Policy evaluation failed."},
-				check:     requirePendingCreatedAt(clockBase)},
+				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 11 * time.Minute,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
@@ -589,7 +612,11 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 		{"refuse: a policy denial leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "deny", wantDecision: "DENY",
-				wantReply: []string{"synthetic evaluator denial"}},
+				wantReply: []string{"synthetic evaluator denial"},
+				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+			// The original requester is still refused before a different administrator succeeds.
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"you cannot approve your own request"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 			// README.md:53 "only once": the successful retry consumed the approval.
