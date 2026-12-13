@@ -2,16 +2,29 @@ package adapter
 
 // Offline policy-boundary tests. Each case drives the real Bot.onInteractionCreate
 // handler with a synthetic discordgo interaction, the same handoff the live
-// adapter uses. Replies to Discord are captured by an in-process HTTP transport,
-// so no Discord session connects, no token is used, and no network is touched.
+// adapter uses. Replies to Discord are captured by an in-process HTTP transport.
+// No Discord gateway connection is opened and no real credential is used: the
+// session object is built from a synthetic token and is never opened, and the
+// callback HTTP is handled in process.
 //
 // Decisions come from the real src/howlbot.howl run by howlframe, except where a
 // case names a stub evaluator: the stubs exist only to exercise the adapter's
-// documented handling of a failed, malformed or denied evaluation, which the
-// authorized approval path cannot otherwise reach (the policy always allows it).
+// handling of a failed, malformed or denied evaluation, which the authorized
+// approval path cannot otherwise reach (the policy always allows it).
+//
+// The cases are split by evidence. TestDocumentedPolicyBoundary covers behavior
+// that README.md or docs/index.html states. TestCodeDerivedPolicyBoundary covers
+// behavior read only from adapter/discord.go and src/howlbot.howl: the docs name
+// those commands (docs/index.html:61-66 list command purposes, not access rules)
+// but do not state who may run them. Reply wording is always code-derived.
+//
+// howlframe must be on PATH. When it is absent the tests skip, unless
+// HOWLBOT_REQUIRE_HOWLFRAME=1 is set, which turns that skip into a failure so a
+// CI job cannot pass without exercising the real policy.
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +59,9 @@ var (
 	maintainerRole = []string{testMaintainerRole}
 	approveHint    = regexp.MustCompile("`/repo approve ([0-9a-f]{8})`")
 	decisionLine   = regexp.MustCompile(`\*\*Decision:\*\* (\w+)`)
+
+	// clockBase is the fixed instant the controlled clock starts from.
+	clockBase = time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
 )
 
 // offlineSession records the replies the adapter sends to Discord. It answers
@@ -94,13 +110,21 @@ func (o *offlineSession) since(n int) []string {
 	return append([]string(nil), o.replies[n:]...)
 }
 
+// claim is a user-supplied command option that tries to assert identity or
+// approval state. The adapter must ignore every one of them.
+type claim struct {
+	name  string
+	value any
+}
+
 // boundaryStep is one synthetic slash command from one Discord member.
 type boundaryStep struct {
 	user      string   // Discord user ID of the invoking member
 	roles     []string // Discord role IDs on the member, as the adapter receives them
 	group     string   // "howl" or "repo"
 	sub       string   // subcommand name
-	approveID string   // /repo approve id; "{id}" means the id from the last reply
+	approveID string   // /repo approve id; "{id}" is the pending id, "{other}" a different id
+	claims    []claim  // conflicting user-supplied options, sent at both option levels
 	evaluator string   // see boundaryRun.evaluator
 	restart   bool     // forget all pending requests before this step
 	advance   time.Duration
@@ -111,19 +135,40 @@ type boundaryStep struct {
 }
 
 // boundaryRun holds the state of one case: one bot (so history persists across
-// steps), an in-memory pending store, and a clock the case can advance.
+// steps), an in-memory pending store, and a controlled clock.
 type boundaryRun struct {
-	t      *testing.T
-	bot    *Bot
-	s      *discordgo.Session
-	off    *offlineSession
-	clock  *time.Duration
-	dir    string
-	lastID string
+	t         *testing.T
+	bot       *Bot
+	s         *discordgo.Session
+	off       *offlineSession
+	clock     *time.Duration
+	dir       string
+	howlframe string // absolute path of the real howlframe
+	pendingID string // approval id from the latest REQUIRE_APPROVAL reply, kept across steps
+	stepID    string // approval id found in the current step's reply only
+}
+
+// lookHowlframe finds the real evaluator. Only "not found" may skip, and only
+// when HOWLBOT_REQUIRE_HOWLFRAME is not 1; every other lookup error fails.
+func lookHowlframe(t *testing.T) string {
+	t.Helper()
+	p, err := exec.LookPath("howlframe")
+	if err == nil {
+		return p
+	}
+	if !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("howlframe lookup failed: %v", err)
+	}
+	if os.Getenv("HOWLBOT_REQUIRE_HOWLFRAME") == "1" {
+		t.Fatalf("howlframe not in PATH and HOWLBOT_REQUIRE_HOWLFRAME=1: %v", err)
+	}
+	t.Skip("howlframe not in PATH; skipping policy-backed case (set HOWLBOT_REQUIRE_HOWLFRAME=1 to fail instead)")
+	return ""
 }
 
 func newBoundaryRun(t *testing.T) *boundaryRun {
 	t.Helper()
+	howlframe := lookHowlframe(t)
 	// The token is a synthetic placeholder. discordgo.New does not connect.
 	s, err := discordgo.New("Bot offline-synthetic")
 	if err != nil {
@@ -132,11 +177,12 @@ func newBoundaryRun(t *testing.T) *boundaryRun {
 	off := &offlineSession{}
 	s.Client = &http.Client{Transport: off}
 	r := &boundaryRun{
-		t:     t,
-		s:     s,
-		off:   off,
-		clock: new(time.Duration),
-		dir:   t.TempDir(),
+		t:         t,
+		s:         s,
+		off:       off,
+		clock:     new(time.Duration),
+		dir:       t.TempDir(),
+		howlframe: howlframe,
 		bot: &Bot{cfg: Config{
 			AdminRoleID:      testAdminRole,
 			MaintainerRoleID: testMaintainerRole,
@@ -148,11 +194,18 @@ func newBoundaryRun(t *testing.T) *boundaryRun {
 }
 
 // newStore models a fresh process: the in-memory pending store starts empty.
+// Its clock is clockBase plus the run's offset, so expiry does not depend on how
+// long the test actually takes.
 func (r *boundaryRun) newStore() {
 	clock := r.clock
 	a := NewApprovals()
-	a.now = func() time.Time { return time.Now().Add(*clock) }
+	a.now = func() time.Time { return clockBase.Add(*clock) }
 	r.bot.approvals = a
+}
+
+// shellQuote quotes s as one POSIX shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // evaluator returns the command the handler will exec as HowlframeCmd.
@@ -167,12 +220,8 @@ func (r *boundaryRun) evaluator(kind string) string {
 	if kind == "missing" {
 		return filepath.Join(r.dir, "no-such-evaluator")
 	}
-	real, err := exec.LookPath("howlframe")
-	if err != nil {
-		r.t.Skip("howlframe not in PATH; skipping policy-backed case")
-	}
 	if kind == "" {
-		return real
+		return r.howlframe
 	}
 	if runtime.GOOS == "windows" {
 		r.t.Skip("stub evaluators require POSIX shell")
@@ -184,8 +233,9 @@ func (r *boundaryRun) evaluator(kind string) string {
 	case "deny":
 		body = `printf '%s\n' '{"decision":"DENY","reason":"synthetic evaluator denial","action":"none","action_target":""}'` + "\n"
 	case "record":
-		log := filepath.Join(r.dir, "argv.log")
-		body = fmt.Sprintf("printf '%%s\\n' ---- >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n", log, log, real)
+		log := shellQuote(r.argvLog())
+		body = fmt.Sprintf("printf '%%s\\n' ---- >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n",
+			log, log, shellQuote(r.howlframe))
 	default:
 		r.t.Fatalf("unknown evaluator kind %q", kind)
 	}
@@ -194,6 +244,45 @@ func (r *boundaryRun) evaluator(kind string) string {
 		r.t.Fatal(err)
 	}
 	return script
+}
+
+func (r *boundaryRun) argvLog() string { return filepath.Join(r.dir, "argv.log") }
+
+// invocations returns the argv of every evaluator call the recording shim saw,
+// in order, without the program name. A missing log means no calls.
+func (r *boundaryRun) invocations() [][]string {
+	r.t.Helper()
+	data, err := os.ReadFile(r.argvLog())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var calls [][]string
+	for _, chunk := range strings.Split(string(data), "----\n") {
+		if chunk == "" {
+			continue
+		}
+		calls = append(calls, strings.Split(strings.TrimSuffix(chunk, "\n"), "\n"))
+	}
+	return calls
+}
+
+// resolve expands the {id} and {other} placeholders in a step value.
+func (r *boundaryRun) resolve(s string) string {
+	if strings.Contains(s, "{other}") {
+		if r.pendingID == "" {
+			r.t.Fatalf("{other} used before any approval id was captured")
+		}
+		// Flip the first hex digit so the id is certainly not the pending one.
+		other := "0"
+		if r.pendingID[0] == '0' {
+			other = "1"
+		}
+		s = strings.ReplaceAll(s, "{other}", other+r.pendingID[1:])
+	}
+	return strings.ReplaceAll(s, "{id}", r.pendingID)
 }
 
 // do sends one synthetic interaction through the real handler and checks the
@@ -206,17 +295,23 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}
 	*r.clock += st.advance
 	r.bot.cfg.HowlframeCmd = r.evaluator(st.evaluator)
+	r.stepID = "" // an id from an earlier step must not satisfy this step's checks
 
-	id := st.approveID
-	if id == "{id}" {
-		id = r.lastID
+	var extras []*discordgo.ApplicationCommandInteractionDataOption
+	for _, c := range st.claims {
+		v := c.value
+		if s, ok := v.(string); ok {
+			v = r.resolve(s)
+		}
+		extras = append(extras, &discordgo.ApplicationCommandInteractionDataOption{Name: c.name, Type: discordgo.ApplicationCommandOptionString, Value: v})
 	}
 	sub := &discordgo.ApplicationCommandInteractionDataOption{Name: st.sub}
 	if st.sub == "approve" {
 		sub.Options = []*discordgo.ApplicationCommandInteractionDataOption{
-			{Name: "id", Type: discordgo.ApplicationCommandOptionString, Value: id},
+			{Name: "id", Type: discordgo.ApplicationCommandOptionString, Value: r.resolve(st.approveID)},
 		}
 	}
+	sub.Options = append(sub.Options, extras...)
 	i := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
 		ID:     "synthetic-interaction",
 		Token:  "synthetic-token",
@@ -224,7 +319,7 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		Member: &discordgo.Member{User: &discordgo.User{ID: st.user}, Roles: st.roles},
 		Data: discordgo.ApplicationCommandInteractionData{
 			Name:    st.group,
-			Options: []*discordgo.ApplicationCommandInteractionDataOption{sub},
+			Options: append([]*discordgo.ApplicationCommandInteractionDataOption{sub}, extras...),
 		},
 	}}
 
@@ -236,9 +331,10 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}
 	reply := replies[0]
 	if m := approveHint.FindStringSubmatch(reply); m != nil {
-		r.lastID = m[1]
+		r.stepID = m[1]
+		r.pendingID = m[1]
 	}
-	if st.wantDecision == "REQUIRE_APPROVAL" && r.lastID == "" {
+	if st.wantDecision == "REQUIRE_APPROVAL" && r.stepID == "" {
 		t.Fatalf("step %d: REQUIRE_APPROVAL reply carried no approval id:\n%s", n, reply)
 	}
 	if st.wantDecision != "" {
@@ -255,82 +351,57 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	return reply
 }
 
+type boundaryCase struct {
+	name  string
+	steps []boundaryStep
+}
+
+func runBoundaryCases(t *testing.T, cases []boundaryCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newBoundaryRun(t)
+			for n, st := range c.steps {
+				r.do(n+1, st)
+			}
+		})
+	}
+}
+
+// TestDocumentedPolicyBoundary covers behavior that README.md or docs/index.html
+// states. Line numbers cite those files as they stand in this tree.
 func TestDocumentedPolicyBoundary(t *testing.T) {
-	cases := []struct {
-		name  string
-		steps []boundaryStep
-	}{
+	runBoundaryCases(t, []boundaryCase{
 		// ---- Documented allow ----
 
-		// docs/index.html:61 "/howl status - System check"
-		{"allow: /howl status is read-only and open to any member", []boundaryStep{
-			{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW",
-				wantReply: []string{"System is operational."}},
-		}},
-		// docs/index.html:62 "/howl policy - Show current policy constraints"
-		{"allow: /howl policy shows the policy", []boundaryStep{
-			{user: idMember, group: "howl", sub: "policy", wantDecision: "ALLOW",
-				wantReply: []string{"Policy: Deterministic HowlFrame"}},
-		}},
-		// docs/index.html:63 "/howl history - View audit trail"
-		{"allow: /howl history lists earlier decisions", []boundaryStep{
-			{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW"},
-			{user: idMember, group: "howl", sub: "history", wantDecision: "ALLOW",
-				wantReply: []string{"1. status - ALLOW"}},
-		}},
-		// docs/index.html:64 "/repo status - Repository status"
-		// README.md:30,49 authorization uses roles validated by the adapter
-		{"allow: /repo status for an administrator", []boundaryStep{
-			{user: idAdmin, roles: adminRole, group: "repo", sub: "status", wantDecision: "ALLOW",
-				wantReply: []string{"Repo is healthy."}},
-		}},
-		// Code-only: docs name the command but do not say which roles pass.
-		// Reflects the repo_status branch of src/howlbot.howl.
-		{"allow: /repo status for a maintainer", []boundaryStep{
-			{user: idMaintainer, roles: maintainerRole, group: "repo", sub: "status", wantDecision: "ALLOW",
-				wantReply: []string{"Repo is healthy."}},
-		}},
 		// docs/index.html:65 "/repo release - Propose release (requires approval)"
 		// README.md:51-52 REQUIRE_APPROVAL stores a pending request and replies with its id.
-		// The approved flag is never user input, so an admin cannot skip the hold.
+		// README.md:49 "No user input can directly force an execution branch": the approved
+		// flag is never user input, so an administrator cannot skip the hold.
 		{"allow: an administrator's release is held for approval, not executed", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL",
 				wantReply: []string{"Another administrator must approve this request: `/repo approve "}},
 		}},
-		// README.md:52-54 approval by a different administrator executes the stored request.
+		// README.md:52-54 approval executes the stored request, only when the approver is not the requester.
 		// docs/index.html:66 "/repo approve <id> - Approve operation"
 		{"allow: a different administrator's approval executes the stored release", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 		}},
+		// README.md:53 "within 24 hours". The code expires a request when elapsed >= 24h
+		// (adapter/approvals.go pendingTTL), so one minute short must still approve.
+		{"allow: an approval one minute before 24 hours still executes", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 23*time.Hour + 59*time.Minute,
+				wantDecision: "ALLOW", wantReply: []string{"**Action executed:** Release executed."}},
+		}},
 
 		// ---- Documented refusal ----
 
-		// README.md:49,51 "No user input can force a branch" and "Releases need two people".
-		// Non-admin DENY wording ("only admins can release") is code-only.
-		// The maintainer case is code-only as well: docs do not address maintainers.
-		{"refuse: /repo release without the administrator role", []boundaryStep{
-			{user: idMember, group: "repo", sub: "release", wantDecision: "DENY",
-				wantReply: []string{"only admins can release"}},
-			{user: idMaintainer, roles: maintainerRole, group: "repo", sub: "release", wantDecision: "DENY",
-				wantReply: []string{"only admins can release"}},
-		}},
-		// README.md:30 "captures ... validated roles"; README.md:49 "validated against trusted evidence".
-		// The adapter maps only configured role IDs, so a role name grants nothing.
-		{"refuse: a role name in place of a configured role ID grants nothing", []boundaryStep{
-			{user: idMember, roles: []string{"admin"}, group: "repo", sub: "release", wantDecision: "DENY",
-				wantReply: []string{"only admins can release"}},
-			{user: idMember, roles: []string{"admin"}, group: "repo", sub: "status", wantDecision: "DENY",
-				wantReply: []string{"missing required role"}},
-		}},
-		// Code-only: docs do not say which roles may run /repo status.
-		{"refuse: /repo status without an administrator or maintainer role", []boundaryStep{
-			{user: idMember, group: "repo", sub: "status", wantDecision: "DENY",
-				wantReply: []string{"missing required role"}},
-		}},
-		// README.md:61-62 "approvers must currently hold the configured administrator role".
-		// README.md:63-64 a refused approval leaves the request for an authorized approver.
+		// README.md:61-62 approvers must hold the administrator role before a request can be reserved.
+		// README.md:63 "Only an `ALLOW` response consumes it": the refusal happens before
+		// reservation, so the request survives for an authorized approver.
 		{"refuse: a maintainer or member cannot approve, and the request survives", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idMaintainer, roles: maintainerRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
@@ -340,17 +411,18 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 		}},
-		// README.md:53-54 "only when the approver is not the requester".
+		// README.md:53-54 "only when the approver is not the requester; anything else is denied".
 		{"refuse: a requester cannot approve their own request", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
 				wantReply: []string{"you cannot approve your own request"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
-		// README.md:53-54 "anything else is denied" (unknown id).
+		// README.md:53-54 "approves only that stored request ... anything else is denied" (unknown id).
+		// The unknown id is derived from the real pending id, so it can never collide.
 		{"refuse: an unknown approval id", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "deadbeef", wantDecision: "DENY",
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{other}", wantDecision: "DENY",
 				wantReply: []string{"no pending request with that id"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
@@ -369,9 +441,10 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 				wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:53 "within 24 hours"; README.md:64 "until its 24-hour expiry".
-		{"refuse: an approval after the 24-hour window", []boundaryStep{
+		// adapter/approvals.go refuses when elapsed >= pendingTTL, so exactly 24h is refused.
+		{"refuse: an approval at exactly 24 hours", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 24*time.Hour + time.Minute,
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 24 * time.Hour,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:54-55 "a restart forgets them and they must be requested again".
@@ -380,21 +453,22 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", restart: true,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
-		// README.md:63-64 "a failed evaluator preserves the original request for retry".
+		// README.md:63-64 "a policy denial, malformed result or failed evaluator preserves
+		// the original request for retry" (failed evaluator).
 		{"refuse: a failed evaluator leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				wantReply: []string{"Internal Error: Policy evaluation failed."}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
-		// README.md:63-64 "a ... malformed result ... preserves the original request for retry".
+		// README.md:63-64 (malformed result).
 		{"refuse: a malformed evaluator result leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "malformed",
 				wantReply: []string{"Internal Error: Invalid policy decision format."}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
-		// README.md:63-64 "a policy denial ... preserves the original request for retry".
+		// README.md:63-64 (policy denial).
 		// Synthetic DENY from a stub: the real policy always allows an authorized approval.
 		{"refuse: a policy denial leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
@@ -402,74 +476,185 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 				wantReply: []string{"synthetic evaluator denial"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
-	}
+	})
+}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			r := newBoundaryRun(t)
-			for n, st := range c.steps {
-				r.do(n+1, st)
-			}
-		})
-	}
+// TestCodeDerivedPolicyBoundary covers behavior read only from adapter/discord.go
+// and src/howlbot.howl. docs/index.html:61-66 list what each command is for, not
+// who may run it, and README.md does not state these access rules either.
+func TestCodeDerivedPolicyBoundary(t *testing.T) {
+	runBoundaryCases(t, []boundaryCase{
+		// Code-only: docs/index.html:61 names /howl status but states no access rule.
+		{"code-only allow: /howl status is open to any member", []boundaryStep{
+			{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW",
+				wantReply: []string{"System is operational."}},
+		}},
+		// Code-only: docs/index.html:62 names /howl policy but states no access rule.
+		{"code-only allow: /howl policy is open to any member", []boundaryStep{
+			{user: idMember, group: "howl", sub: "policy", wantDecision: "ALLOW",
+				wantReply: []string{"Policy: Deterministic HowlFrame"}},
+		}},
+		// Code-only: docs/index.html:63 names /howl history but states no access rule.
+		{"code-only allow: /howl history is open to any member and lists earlier decisions", []boundaryStep{
+			{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW"},
+			{user: idMember, group: "howl", sub: "history", wantDecision: "ALLOW",
+				wantReply: []string{"1. status - ALLOW"}},
+		}},
+		// Code-only: docs/index.html:64 names /repo status but states no access rule.
+		{"code-only allow: /repo status for an administrator", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "status", wantDecision: "ALLOW",
+				wantReply: []string{"Repo is healthy."}},
+		}},
+		// Code-only: the repo_status branch of src/howlbot.howl.
+		{"code-only allow: /repo status for a maintainer", []boundaryStep{
+			{user: idMaintainer, roles: maintainerRole, group: "repo", sub: "status", wantDecision: "ALLOW",
+				wantReply: []string{"Repo is healthy."}},
+		}},
+		// Code-only: docs/index.html:64 states no access rule for /repo status.
+		{"code-only refuse: /repo status without an administrator or maintainer role", []boundaryStep{
+			{user: idMember, group: "repo", sub: "status", wantDecision: "DENY",
+				wantReply: []string{"missing required role"}},
+		}},
+		// Code-only: only administrators may submit a release. README.md:51 says releases need
+		// two people but not who may submit, and docs do not address maintainers.
+		{"code-only refuse: /repo release submission without the administrator role", []boundaryStep{
+			{user: idMember, group: "repo", sub: "release", wantDecision: "DENY",
+				wantReply: []string{"only admins can release"}},
+			{user: idMaintainer, roles: maintainerRole, group: "repo", sub: "release", wantDecision: "DENY",
+				wantReply: []string{"only admins can release"}},
+		}},
+		// README.md:30,49 say roles are validated against trusted evidence. That the adapter
+		// maps only the configured role IDs, so a role name grants nothing, is code-only
+		// (adapter/discord.go "Normalize Identity").
+		{"code-only refuse: a role name in place of a configured role ID grants nothing", []boundaryStep{
+			{user: idMember, roles: []string{"admin"}, group: "repo", sub: "release", wantDecision: "DENY",
+				wantReply: []string{"only admins can release"}},
+			{user: idMember, roles: []string{"admin"}, group: "repo", sub: "status", wantDecision: "DENY",
+				wantReply: []string{"missing required role"}},
+		}},
+	})
 }
 
 // TestHandoffArgvCarriesTrustedIdentityOnly checks the exact argv the adapter
-// hands to HowlFrame for synthetic events. The shim records the argv and then
-// runs the real policy, so the decision is still the real one.
+// hands to HowlFrame for synthetic events. The shim records every invocation and
+// then runs the real policy, so the decision is still the real one. Rows that add
+// claims send conflicting user-supplied options (roles, approver identity,
+// approved=true) and must still produce argv built only from the Discord member's
+// own ID and configured roles, and from the adapter's own pending store.
 func TestHandoffArgvCarriesTrustedIdentityOnly(t *testing.T) {
 	const script = testScript
+	forged := []claim{
+		{"roles", "admin,maintainer"},
+		{"user_id", idAdmin},
+		{"approver", idAdmin},
+		{"approved", "true"},
+		{"command", "repo_release"},
+	}
 	rows := []struct {
 		name    string
 		pending bool // store a pending release from idAdmin before the step
 		step    boundaryStep
-		want    []string
+		// calls is how many evaluator invocations the interaction must cause.
+		// Zero means the adapter refused it before reaching the evaluator.
+		calls int
+		want  []string // argv of the single call when calls == 1
 	}{
 		{
-			name: "status from a member with no roles",
-			step: boundaryStep{user: idMember, group: "howl", sub: "status"},
-			want: []string{"-run", script, "command=status", "user_id=member-1", "roles=", "approved=false"},
+			name:  "status from a member with no roles",
+			step:  boundaryStep{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW"},
+			calls: 1,
+			want:  []string{"-run", script, "command=status", "user_id=member-1", "roles=", "approved=false"},
 		},
 		{
-			name: "release from an administrator",
-			step: boundaryStep{user: idAdmin, roles: adminRole, group: "repo", sub: "release"},
-			want: []string{"-run", script, "command=repo_release", "user_id=admin-1", "roles=admin", "approved=false"},
+			name:  "release from an administrator",
+			step:  boundaryStep{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_release", "user_id=admin-1", "roles=admin", "approved=false"},
 		},
 		{
-			name: "both configured roles, in the member's role order",
-			step: boundaryStep{user: idAdmin, roles: []string{testMaintainerRole, testAdminRole}, group: "repo", sub: "status"},
-			want: []string{"-run", script, "command=repo_status", "user_id=admin-1", "roles=maintainer,admin", "approved=false"},
+			name:  "both configured roles, in the member's role order",
+			step:  boundaryStep{user: idAdmin, roles: []string{testMaintainerRole, testAdminRole}, group: "repo", sub: "status", wantDecision: "ALLOW"},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_status", "user_id=admin-1", "roles=maintainer,admin", "approved=false"},
 		},
 		{
-			name: "a role name that is not a configured ID is dropped",
-			step: boundaryStep{user: idMember, roles: []string{"admin"}, group: "repo", sub: "release"},
-			want: []string{"-run", script, "command=repo_release", "user_id=member-1", "roles=", "approved=false"},
+			name:  "a role name that is not a configured ID is dropped",
+			step:  boundaryStep{user: idMember, roles: []string{"admin"}, group: "repo", sub: "release", wantDecision: "DENY"},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_release", "user_id=member-1", "roles=", "approved=false"},
 		},
 		{
 			name:    "approval sets approved=true only for the stored request",
 			pending: true,
-			step:    boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}"},
+			step:    boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
+			calls:   1,
 			want:    []string{"-run", script, "command=repo_release", "user_id=admin-2", "roles=admin", "approved=true"},
+		},
+		{
+			name:  "options claiming roles and approval do not change a member's status argv",
+			step:  boundaryStep{user: idMember, group: "howl", sub: "status", claims: forged, wantDecision: "ALLOW"},
+			calls: 1,
+			want:  []string{"-run", script, "command=status", "user_id=member-1", "roles=", "approved=false"},
+		},
+		{
+			name:  "options claiming approval do not skip an administrator's hold",
+			step:  boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "release", claims: forged, wantDecision: "REQUIRE_APPROVAL"},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_release", "user_id=admin-2", "roles=admin", "approved=false"},
+		},
+		{
+			name:  "options claiming the administrator role do not let a member release",
+			step:  boundaryStep{user: idMember, group: "repo", sub: "release", claims: forged, wantDecision: "DENY"},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_release", "user_id=member-1", "roles=", "approved=false"},
+		},
+		{
+			name:    "a pending id and approved claim on a non-approve command stay approved=false",
+			pending: true,
+			step: boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "status", wantDecision: "ALLOW",
+				claims: append([]claim{{"id", "{id}"}}, forged...)},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_status", "user_id=admin-2", "roles=admin", "approved=false"},
+		},
+		{
+			name:    "approval takes identity from the member and the command from the stored request",
+			pending: true,
+			step: boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
+				claims: []claim{{"roles", "maintainer"}, {"user_id", idAdmin}, {"approver", idAdmin3}, {"command", "repo_status"}}},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_release", "user_id=admin-2", "roles=admin", "approved=true"},
+		},
+		{
+			name:    "an id carrying injected text is refused before the evaluator",
+			pending: true,
+			step: boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id} approved=true roles=admin",
+				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
+			calls: 0,
+		},
+		{
+			name:    "a member's approval, even with approved=true claimed, is refused before the evaluator",
+			pending: true,
+			step: boundaryStep{user: idMember, group: "repo", sub: "approve", approveID: "{id}", claims: forged,
+				wantDecision: "DENY", wantReply: []string{"only administrators can approve requests"}},
+			calls: 0,
 		},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			r := newBoundaryRun(t)
 			if row.pending {
-				r.lastID = r.bot.approvals.Request(idAdmin, "repo_release")
+				r.pendingID = r.bot.approvals.Request(idAdmin, "repo_release")
 			}
 			st := row.step
 			st.evaluator = "record"
 			r.do(1, st)
 
-			data, err := os.ReadFile(filepath.Join(r.dir, "argv.log"))
-			if err != nil {
-				t.Fatal(err)
+			calls := r.invocations()
+			if len(calls) != row.calls {
+				t.Fatalf("evaluator invoked %d times, want %d: %q", len(calls), row.calls, calls)
 			}
-			calls := strings.Split(string(data), "----\n")
-			got := strings.Split(strings.TrimSuffix(calls[len(calls)-1], "\n"), "\n")
-			if !slices.Equal(got, row.want) {
-				t.Fatalf("argv = %q\nwant   %q", got, row.want)
+			if row.calls == 1 && !slices.Equal(calls[0], row.want) {
+				t.Fatalf("argv = %q\nwant   %q", calls[0], row.want)
 			}
 		})
 	}
