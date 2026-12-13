@@ -523,14 +523,33 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				wantReply: []string{"Internal Error: Policy evaluation failed."}},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."}},
+			// README.md:53 "only once": the successful retry consumed the approval.
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:63-64 (malformed result).
 		{"refuse: a malformed evaluator result leaves the request retriable", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "malformed",
 				wantReply: []string{"Internal Error: Invalid policy decision format."}},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."}},
+			// README.md:53 "only once": the successful retry consumed the approval.
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"no pending request with that id"}},
+		}},
+		// README.md:63-64 "preserves the original request for retry until its 24-hour
+		// expiry": a failed attempt does not renew the request. It fails near the
+		// deadline, and a retry after the original 24 hours is refused.
+		{"refuse: a failed attempt does not extend the original 24-hour expiry", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
+				advance:   23*time.Hour + 50*time.Minute,
+				wantReply: []string{"Internal Error: Policy evaluation failed."}},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 11 * time.Minute,
+				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:63-64 (policy denial).
 		// Synthetic DENY from a stub: the real policy always allows an authorized approval.
@@ -538,7 +557,11 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "deny", wantDecision: "DENY",
 				wantReply: []string{"synthetic evaluator denial"}},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."}},
+			// README.md:53 "only once": the successful retry consumed the approval.
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"no pending request with that id"}},
 		}},
 	})
 }
