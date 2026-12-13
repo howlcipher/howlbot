@@ -19,8 +19,11 @@ package adapter
 // but do not state who may run them. Reply wording is always code-derived.
 //
 // howlframe must be on PATH. When it is absent the tests skip, unless
-// HOWLBOT_REQUIRE_HOWLFRAME=1 is set, which turns that skip into a failure so a
-// CI job cannot pass without exercising the real policy.
+// HOWLBOT_REQUIRE_HOWLFRAME=1 is set, which turns that skip into a failure. It is
+// for CI or local runs that must not skip; this repository's hosted CI currently
+// runs only the placement check, not these tests. exec.LookPath reports
+// ErrNotFound for a non-executable file as well as an absent one, so the env var
+// makes both fatal.
 
 import (
 	"encoding/json"
@@ -124,9 +127,10 @@ type boundaryStep struct {
 	group     string   // "howl" or "repo"
 	sub       string   // subcommand name
 	approveID string   // /repo approve id; "{id}" is the pending id, "{other}" a different id
+	omitID    bool     // /repo approve: leave the id option out entirely
 	claims    []claim  // conflicting user-supplied options, sent at both option levels
 	evaluator string   // see boundaryRun.evaluator
-	restart   bool     // forget all pending requests before this step
+	restart   bool     // restart the bot through NewBot before this step
 	advance   time.Duration
 	// wantDecision, when set, must equal the reply's **Decision:** value.
 	wantDecision string
@@ -143,7 +147,7 @@ type boundaryRun struct {
 	off       *offlineSession
 	clock     *time.Duration
 	dir       string
-	howlframe string // absolute path of the real howlframe
+	howlframe string // path of the real howlframe as resolved by exec.LookPath (may be relative to PATH entries)
 	pendingID string // approval id from the latest REQUIRE_APPROVAL reply, kept across steps
 	stepID    string // approval id found in the current step's reply only
 }
@@ -170,37 +174,40 @@ func newBoundaryRun(t *testing.T) *boundaryRun {
 	t.Helper()
 	howlframe := lookHowlframe(t)
 	// The token is a synthetic placeholder. discordgo.New does not connect.
-	s, err := discordgo.New("Bot offline-synthetic")
-	if err != nil {
-		t.Fatal(err)
-	}
-	off := &offlineSession{}
-	s.Client = &http.Client{Transport: off}
 	r := &boundaryRun{
 		t:         t,
-		s:         s,
-		off:       off,
+		off:       &offlineSession{},
 		clock:     new(time.Duration),
 		dir:       t.TempDir(),
 		howlframe: howlframe,
-		bot: &Bot{cfg: Config{
-			AdminRoleID:      testAdminRole,
-			MaintainerRoleID: testMaintainerRole,
-			HowlbotScript:    testScript,
-		}},
 	}
-	r.newStore()
+	r.startBot()
 	return r
 }
 
-// newStore models a fresh process: the in-memory pending store starts empty.
-// Its clock is clockBase plus the run's offset, so expiry does not depend on how
-// long the test actually takes.
-func (r *boundaryRun) newStore() {
+// startBot builds the bot through the production constructor, NewBot, which is
+// what main.go calls before bot.Start. Start (the Discord gateway Open and command
+// registration) is never called. NewBot returns a session that is not connected;
+// the test only points its HTTP client at the in-process transport and replaces
+// the approvals clock with the controlled one. Calling startBot again models a
+// process restart: whatever state NewBot gives a new bot is all the new bot has.
+func (r *boundaryRun) startBot() {
+	r.t.Helper()
+	bot, err := NewBot(Config{
+		DiscordToken:     "offline-synthetic", // placeholder; never sent anywhere
+		AdminRoleID:      testAdminRole,
+		MaintainerRoleID: testMaintainerRole,
+		HowlbotScript:    testScript,
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	bot.Session.Client = &http.Client{Transport: r.off}
+	// Expiry must not depend on how long the test takes: clockBase plus the run's offset.
 	clock := r.clock
-	a := NewApprovals()
-	a.now = func() time.Time { return clockBase.Add(*clock) }
-	r.bot.approvals = a
+	bot.approvals.now = func() time.Time { return clockBase.Add(*clock) }
+	r.bot = bot
+	r.s = bot.Session
 }
 
 // shellQuote quotes s as one POSIX shell word.
@@ -234,7 +241,9 @@ func (r *boundaryRun) evaluator(kind string) string {
 		body = `printf '%s\n' '{"decision":"DENY","reason":"synthetic evaluator denial","action":"none","action_target":""}'` + "\n"
 	case "record":
 		log := shellQuote(r.argvLog())
-		body = fmt.Sprintf("printf '%%s\\n' ---- >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n",
+		// One "CALL <argc>" line per invocation, then argc argument lines, so a call
+		// with no arguments is still counted.
+		body = fmt.Sprintf("printf 'CALL %%s\\n' \"$#\" >> %s\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %s; done\nexec %s \"$@\"\n",
 			log, log, shellQuote(r.howlframe))
 	default:
 		r.t.Fatalf("unknown evaluator kind %q", kind)
@@ -249,7 +258,8 @@ func (r *boundaryRun) evaluator(kind string) string {
 func (r *boundaryRun) argvLog() string { return filepath.Join(r.dir, "argv.log") }
 
 // invocations returns the argv of every evaluator call the recording shim saw,
-// in order, without the program name. A missing log means no calls.
+// in order, without the program name. A missing log means no calls. Calls with
+// no arguments are counted (as empty slices).
 func (r *boundaryRun) invocations() [][]string {
 	r.t.Helper()
 	data, err := os.ReadFile(r.argvLog())
@@ -260,11 +270,14 @@ func (r *boundaryRun) invocations() [][]string {
 		r.t.Fatal(err)
 	}
 	var calls [][]string
-	for _, chunk := range strings.Split(string(data), "----\n") {
-		if chunk == "" {
-			continue
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	for len(lines) > 0 && !(len(lines) == 1 && lines[0] == "") {
+		var argc int
+		if _, err := fmt.Sscanf(lines[0], "CALL %d", &argc); err != nil || argc < 0 || argc > len(lines)-1 {
+			r.t.Fatalf("malformed argv log record %q in %q", lines[0], data)
 		}
-		calls = append(calls, strings.Split(strings.TrimSuffix(chunk, "\n"), "\n"))
+		calls = append(calls, append([]string{}, lines[1:1+argc]...))
+		lines = lines[1+argc:]
 	}
 	return calls
 }
@@ -291,7 +304,7 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	t := r.t
 	t.Helper()
 	if st.restart {
-		r.newStore()
+		r.startBot()
 	}
 	*r.clock += st.advance
 	r.bot.cfg.HowlframeCmd = r.evaluator(st.evaluator)
@@ -306,7 +319,7 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		extras = append(extras, &discordgo.ApplicationCommandInteractionDataOption{Name: c.name, Type: discordgo.ApplicationCommandOptionString, Value: v})
 	}
 	sub := &discordgo.ApplicationCommandInteractionDataOption{Name: st.sub}
-	if st.sub == "approve" {
+	if st.sub == "approve" && !st.omitID {
 		sub.Options = []*discordgo.ApplicationCommandInteractionDataOption{
 			{Name: "id", Type: discordgo.ApplicationCommandOptionString, Value: r.resolve(st.approveID)},
 		}
@@ -376,8 +389,8 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 
 		// docs/index.html:65 "/repo release - Propose release (requires approval)"
 		// README.md:51-52 REQUIRE_APPROVAL stores a pending request and replies with its id.
-		// README.md:49 "No user input can directly force an execution branch": the approved
-		// flag is never user input, so an administrator cannot skip the hold.
+		// README.md:51 "Releases need two people": the approved flag is never user
+		// input, so an administrator cannot skip the hold.
 		{"allow: an administrator's release is held for approval, not executed", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL",
 				wantReply: []string{"Another administrator must approve this request: `/repo approve "}},
@@ -389,8 +402,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
 				wantReply: []string{"**Action executed:** Release executed."}},
 		}},
-		// README.md:53 "within 24 hours". The code expires a request when elapsed >= 24h
-		// (adapter/approvals.go pendingTTL), so one minute short must still approve.
+		// README.md:53 "within 24 hours": one minute short of 24 hours must still approve.
 		{"allow: an approval one minute before 24 hours still executes", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 23*time.Hour + 59*time.Minute,
@@ -426,8 +438,17 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 				wantReply: []string{"no pending request with that id"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
-		// docs/index.html:66 "/repo approve <id>" requires the id.
-		{"refuse: /repo approve without an id", []boundaryStep{
+		// README.md:53-54 "approves only that stored request ... anything else is denied".
+		// adapter/discord.go:84 marks the id option Required, so Discord should not send
+		// such a command; this is defense in depth in the adapter.
+		{"refuse: /repo approve with the id option omitted", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", omitID: true, wantDecision: "DENY",
+				wantReply: []string{"give the request id"}},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
+		}},
+		// Same rule, id option present but empty.
+		{"refuse: /repo approve with an empty id", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "", wantDecision: "DENY",
 				wantReply: []string{"give the request id"}},
@@ -441,13 +462,15 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 				wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:53 "within 24 hours"; README.md:64 "until its 24-hour expiry".
-		// adapter/approvals.go refuses when elapsed >= pendingTTL, so exactly 24h is refused.
-		{"refuse: an approval at exactly 24 hours", []boundaryStep{
+		// One minute past 24 hours is clearly outside the window. Exactly 24h is not
+		// settled by the README; see the code-derived test.
+		{"refuse: an approval after 24 hours", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
-			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 24 * time.Hour,
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 24*time.Hour + time.Minute,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
 		// README.md:54-55 "a restart forgets them and they must be requested again".
+		// The restart step builds a new bot with NewBot, as main.go does, then submits the old id.
 		{"refuse: a restart forgets pending requests", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", restart: true,
@@ -484,6 +507,13 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 // who may run it, and README.md does not state these access rules either.
 func TestCodeDerivedPolicyBoundary(t *testing.T) {
 	runBoundaryCases(t, []boundaryCase{
+		// Code-only: README.md:53 says "within 24 hours" but does not settle exactly 24h.
+		// adapter/approvals.go refuses when elapsed >= pendingTTL, so exactly 24h is refused.
+		{"code-only refuse: an approval at exactly 24 hours", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 24 * time.Hour,
+				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
+		}},
 		// Code-only: docs/index.html:61 names /howl status but states no access rule.
 		{"code-only allow: /howl status is open to any member", []boundaryStep{
 			{user: idMember, group: "howl", sub: "status", wantDecision: "ALLOW",
