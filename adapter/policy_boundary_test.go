@@ -61,6 +61,7 @@ var (
 	adminRole      = []string{testAdminRole}
 	maintainerRole = []string{testMaintainerRole}
 	approveHint    = regexp.MustCompile("`/repo approve ([0-9a-f]{8})`")
+	actionExecuted = "**Action executed:**"
 	decisionLine   = regexp.MustCompile(`\*\*Decision:\*\* (\w+)`)
 
 	// clockBase is the fixed instant the controlled clock starts from.
@@ -72,10 +73,14 @@ var (
 type offlineSession struct {
 	mu      sync.Mutex
 	replies []string
+	strays  []string // non-callback requests the adapter attempted (refused, but recorded)
 }
 
 func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !strings.HasSuffix(req.URL.Path, "/callback") {
+		o.mu.Lock()
+		o.strays = append(o.strays, req.Method+" "+req.URL.Path)
+		o.mu.Unlock()
 		return nil, fmt.Errorf("offline test refused non-callback request %s", req.URL.Path)
 	}
 	raw, err := io.ReadAll(req.Body)
@@ -105,6 +110,18 @@ func (o *offlineSession) count() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return len(o.replies)
+}
+
+func (o *offlineSession) strayCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.strays)
+}
+
+func (o *offlineSession) straysSince(n int) []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.strays[n:]...)
 }
 
 func (o *offlineSession) since(n int) []string {
@@ -336,9 +353,16 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		},
 	}}
 
-	before := r.off.count()
+	before, strayBefore := r.off.count(), r.off.strayCount()
 	r.bot.onInteractionCreate(r.s, i)
 	replies := r.off.since(before)
+	// The adapter's only effect channel is Discord HTTP: src/howlbot.howl decides,
+	// and the handler dispatches an action by replying with "**Action executed:**"
+	// (there is no other action executor). So "nothing executed" means no such
+	// marker and no request other than the one interaction callback.
+	if stray := r.off.straysSince(strayBefore); len(stray) != 0 {
+		t.Fatalf("step %d: adapter attempted requests beyond the interaction callback: %q", n, stray)
+	}
 	if len(replies) != 1 {
 		t.Fatalf("step %d: want exactly one reply to Discord, got %d", n, len(replies))
 	}
@@ -355,6 +379,9 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		if m == nil || m[1] != st.wantDecision {
 			t.Fatalf("step %d: decision = %v, want %s; reply:\n%s", n, m, st.wantDecision, reply)
 		}
+	}
+	if st.wantDecision != "ALLOW" && strings.Contains(reply, actionExecuted) {
+		t.Fatalf("step %d: a held, refused or failed step reported an executed action:\n%s", n, reply)
 	}
 	for _, want := range st.wantReply {
 		if !strings.Contains(reply, want) {
@@ -390,8 +417,10 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 		// docs/index.html:65 "/repo release - Propose release (requires approval)"
 		// README.md:51-52 REQUIRE_APPROVAL stores a pending request and replies with its id.
 		// README.md:51 "Releases need two people": the approved flag is never user
-		// input, so an administrator cannot skip the hold.
-		{"allow: an administrator's release is held for approval, not executed", []boundaryStep{
+		// input, so a submitted release is held rather than executed. Who may submit
+		// is not documented: using an administrator as the submitter is fixture setup
+		// (code-derived, see the release submission rule in TestCodeDerivedPolicyBoundary).
+		{"allow: a submitted release is held for approval, not executed", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL",
 				wantReply: []string{"Another administrator must approve this request: `/repo approve "}},
 		}},
@@ -545,6 +574,10 @@ func TestCodeDerivedPolicyBoundary(t *testing.T) {
 			{user: idMember, group: "repo", sub: "status", wantDecision: "DENY",
 				wantReply: []string{"missing required role"}},
 		}},
+		// Code-only: an administrator may submit a release, and it is held, not denied.
+		{"code-only allow: an administrator may submit a release, which is held", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+		}},
 		// Code-only: only administrators may submit a release. README.md:51 says releases need
 		// two people but not who may submit, and docs do not address maintainers.
 		{"code-only refuse: /repo release submission without the administrator role", []boundaryStep{
@@ -582,8 +615,10 @@ func TestHandoffArgvCarriesTrustedIdentityOnly(t *testing.T) {
 	}
 	rows := []struct {
 		name    string
-		pending bool // store a pending release from idAdmin before the step
-		step    boundaryStep
+		pending bool // store a pending request from idAdmin before the step
+		// pendingCmd is the stored command; empty means repo_release.
+		pendingCmd string
+		step       boundaryStep
 		// calls is how many evaluator invocations the interaction must cause.
 		// Zero means the adapter refused it before reaching the evaluator.
 		calls int
@@ -655,6 +690,17 @@ func TestHandoffArgvCarriesTrustedIdentityOnly(t *testing.T) {
 			want:  []string{"-run", script, "command=repo_release", "user_id=admin-2", "roles=admin", "approved=true"},
 		},
 		{
+			// A handler that hard-coded repo_release for approvals would pass every
+			// other approval row; the stored command here is distinguishable.
+			name:       "approval evaluates the stored command, not a hard-coded release",
+			pending:    true,
+			pendingCmd: "repo_status",
+			step: boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW",
+				wantReply: []string{"Repo is healthy."}},
+			calls: 1,
+			want:  []string{"-run", script, "command=repo_status", "user_id=admin-2", "roles=admin", "approved=true"},
+		},
+		{
 			name:    "an id carrying injected text is refused before the evaluator",
 			pending: true,
 			step: boundaryStep{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id} approved=true roles=admin",
@@ -673,7 +719,11 @@ func TestHandoffArgvCarriesTrustedIdentityOnly(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			r := newBoundaryRun(t)
 			if row.pending {
-				r.pendingID = r.bot.approvals.Request(idAdmin, "repo_release")
+				cmd := row.pendingCmd
+				if cmd == "" {
+					cmd = "repo_release"
+				}
+				r.pendingID = r.bot.approvals.Request(idAdmin, cmd)
 			}
 			st := row.step
 			st.evaluator = "record"
