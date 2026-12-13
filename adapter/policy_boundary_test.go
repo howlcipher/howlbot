@@ -50,6 +50,9 @@ const (
 	testMaintainerRole = "role-maintainer"
 	testScript         = "../src/howlbot.howl"
 
+	syntheticInteractionID    = "synthetic-interaction"
+	syntheticInteractionToken = "synthetic-token"
+
 	idMember     = "member-1"
 	idMaintainer = "maint-1"
 	idAdmin      = "admin-1"
@@ -77,11 +80,13 @@ type offlineSession struct {
 }
 
 func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !strings.HasSuffix(req.URL.Path, "/callback") {
+	// Only the response to the synthetic interaction itself is expected: a POST to
+	// exactly its callback URL. Anything else is recorded as a stray request.
+	if req.Method != http.MethodPost || req.URL.String() != discordgo.EndpointInteractionResponse(syntheticInteractionID, syntheticInteractionToken) {
 		o.mu.Lock()
-		o.strays = append(o.strays, req.Method+" "+req.URL.Path)
+		o.strays = append(o.strays, req.Method+" "+req.URL.String())
 		o.mu.Unlock()
-		return nil, fmt.Errorf("offline test refused non-callback request %s", req.URL.Path)
+		return nil, fmt.Errorf("offline test refused unexpected request %s %s", req.Method, req.URL)
 	}
 	raw, err := io.ReadAll(req.Body)
 	if err != nil {
@@ -237,7 +242,8 @@ func shellQuote(s string) string {
 //	""          the real howlframe on PATH, running src/howlbot.howl
 //	"missing"   a binary that does not exist (evaluator failure)
 //	"malformed" a stub that prints a non-JSON result
-//	"deny"      a stub that returns a synthetic DENY
+//	"deny"      a stub that returns a synthetic DENY that still names a send_message
+//	            action, so dispatching an action without checking the decision is caught
 //	"record"    the real howlframe behind a shim that logs the argv it was given
 func (r *boundaryRun) evaluator(kind string) string {
 	r.t.Helper()
@@ -255,7 +261,7 @@ func (r *boundaryRun) evaluator(kind string) string {
 	case "malformed":
 		body = `printf '%s\n' 'not a policy decision'` + "\n"
 	case "deny":
-		body = `printf '%s\n' '{"decision":"DENY","reason":"synthetic evaluator denial","action":"none","action_target":""}'` + "\n"
+		body = `printf '%s\n' '{"decision":"DENY","reason":"synthetic evaluator denial","action":"send_message","action_target":"synthetic denied action must not run"}'` + "\n"
 	case "record":
 		log := shellQuote(r.argvLog())
 		// One "CALL <argc>" line per invocation, then argc argument lines, so a call
@@ -343,8 +349,8 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}
 	sub.Options = append(sub.Options, extras...)
 	i := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
-		ID:     "synthetic-interaction",
-		Token:  "synthetic-token",
+		ID:     syntheticInteractionID,
+		Token:  syntheticInteractionToken,
 		Type:   discordgo.InteractionApplicationCommand,
 		Member: &discordgo.Member{User: &discordgo.User{ID: st.user}, Roles: st.roles},
 		Data: discordgo.ApplicationCommandInteractionData{
@@ -368,6 +374,12 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}
 	reply := replies[0]
 	if m := approveHint.FindStringSubmatch(reply); m != nil {
+		// Only the hold issues an approval id. Retries must reuse that exact id, so
+		// a refusal or error reply that carries a fresh id is a failure rather than
+		// something that could replace the id under test.
+		if st.wantDecision != "REQUIRE_APPROVAL" {
+			t.Fatalf("step %d: a non-hold reply issued an approval id %q:\n%s", n, m[1], reply)
+		}
 		r.stepID = m[1]
 		r.pendingID = m[1]
 	}
