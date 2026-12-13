@@ -1,5 +1,9 @@
 # Change log
 
+## Unreleased
+
+- Add offline policy-boundary tests: synthetic interactions drive the real Discord handler (no session, no token, no network) and assert the documented allow and refusal behavior.
+
 - Add the canonical HowlProject marker and a hosted placement check.
 
 
