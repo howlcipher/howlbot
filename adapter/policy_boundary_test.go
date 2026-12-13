@@ -93,6 +93,7 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var body struct {
+		Type discordgo.InteractionResponseType `json:"type"`
 		Data struct {
 			Content string `json:"content"`
 		} `json:"data"`
@@ -102,6 +103,11 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	o.mu.Lock()
 	o.replies = append(o.replies, body.Data.Content)
+	if body.Type != discordgo.InteractionResponseChannelMessageWithSource {
+		// Every adapter reply must be a channel message with source (type 4); a
+		// deferred or update-style acknowledgment is recorded as a failure.
+		o.strays = append(o.strays, fmt.Sprintf("callback response type %d, want %d", body.Type, discordgo.InteractionResponseChannelMessageWithSource))
+	}
 	o.mu.Unlock()
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -158,6 +164,8 @@ type boundaryStep struct {
 	wantDecision string
 	// wantReply substrings that must appear in the reply.
 	wantReply []string
+	// check, when set, inspects the run's state after the step.
+	check func(r *boundaryRun)
 }
 
 // boundaryRun holds the state of one case: one bot (so history persists across
@@ -400,7 +408,31 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 			t.Fatalf("step %d: reply missing %q; reply:\n%s", n, want, reply)
 		}
 	}
+	if st.check != nil {
+		st.check(r)
+	}
 	return reply
+}
+
+// requirePendingCreatedAt asserts the run's pending request (r.pendingID) is
+// still stored, not held by a reservation, and keeps its original creation time.
+func requirePendingCreatedAt(want time.Time) func(r *boundaryRun) {
+	return func(r *boundaryRun) {
+		r.t.Helper()
+		a := r.bot.approvals
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		req, ok := a.pending[r.pendingID]
+		if !ok {
+			r.t.Fatalf("pending request %q was lost after the failed evaluation", r.pendingID)
+		}
+		if !req.created.Equal(want) {
+			r.t.Fatalf("pending request %q created = %v, want original %v", r.pendingID, req.created, want)
+		}
+		if req.reservation != nil {
+			r.t.Fatalf("pending request %q is still reserved after the failed evaluation", r.pendingID)
+		}
+	}
 }
 
 type boundaryCase struct {
@@ -547,7 +579,8 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				advance:   23*time.Hour + 50*time.Minute,
-				wantReply: []string{"Internal Error: Policy evaluation failed."}},
+				wantReply: []string{"Internal Error: Policy evaluation failed."},
+				check:     requirePendingCreatedAt(clockBase)},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 11 * time.Minute,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
