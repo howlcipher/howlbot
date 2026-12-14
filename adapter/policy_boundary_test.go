@@ -76,6 +76,7 @@ var (
 type offlineSession struct {
 	mu       sync.Mutex
 	replies  []string
+	statuses []int    // HTTP status returned for each accepted callback attempt
 	failNext bool     // answer callbacks with HTTP 500 (after recording the reply)
 	strays   []string // non-callback requests the adapter attempted (refused, but recorded)
 }
@@ -117,6 +118,7 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 	if o.failNext {
 		status = http.StatusInternalServerError
 	}
+	o.statuses = append(o.statuses, status)
 	o.mu.Unlock()
 	return &http.Response{
 		StatusCode: status,
@@ -133,6 +135,18 @@ func (o *offlineSession) recordBad(why string) {
 	defer o.mu.Unlock()
 	o.replies = append(o.replies, "")
 	o.strays = append(o.strays, why)
+}
+
+func (o *offlineSession) statusesSince(n int) []int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]int(nil), o.statuses[n:]...)
+}
+
+func (o *offlineSession) statusCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return len(o.statuses)
 }
 
 func (o *offlineSession) setFail(v bool) {
@@ -383,9 +397,9 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		if s, ok := v.(string); ok {
 			v = r.resolve(s)
 		}
-		extras = append(extras, &discordgo.ApplicationCommandInteractionDataOption{Name: c.name, Type: discordgo.ApplicationCommandOptionString, Value: v})
+		extras = append(extras, &discordgo.ApplicationCommandInteractionDataOption{Name: c.name, Type: optionType(v), Value: v})
 	}
-	sub := &discordgo.ApplicationCommandInteractionDataOption{Name: st.sub}
+	sub := &discordgo.ApplicationCommandInteractionDataOption{Name: st.sub, Type: discordgo.ApplicationCommandOptionSubCommand}
 	if st.sub == "approve" && !st.omitID {
 		sub.Options = []*discordgo.ApplicationCommandInteractionDataOption{
 			{Name: "id", Type: discordgo.ApplicationCommandOptionString, Value: r.resolve(st.approveID)},
@@ -404,9 +418,17 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}}
 
 	before, strayBefore := r.off.count(), r.off.strayCount()
+	statusBefore := r.off.statusCount()
 	r.off.setFail(st.failReply)
 	r.bot.onInteractionCreate(r.s, i)
 	r.off.setFail(false)
+	wantStatus := http.StatusOK
+	if st.failReply {
+		wantStatus = http.StatusInternalServerError
+	}
+	if got := r.off.statusesSince(statusBefore); len(got) != 1 || got[0] != wantStatus {
+		t.Fatalf("step %d: callback HTTP statuses = %v, want exactly [%d]", n, got, wantStatus)
+	}
 	replies := r.off.since(before)
 	// The adapter's only effect channel is Discord HTTP: src/howlbot.howl decides,
 	// and the handler dispatches an action by replying with "**Action executed:**"
@@ -427,6 +449,12 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 			t.Fatalf("step %d: a non-hold reply issued an approval id %q:\n%s", n, m[1], reply)
 		}
 		r.stepID = m[1]
+		// Approvals draws 32-bit random ids and has no id source to seed, and its
+		// insert overwrites on a collision, so two holds sharing an id (about 2^-32)
+		// cannot be told apart. Skip that run rather than flake.
+		if slices.Contains(r.holdIDs, m[1]) {
+			t.Skipf("step %d: two holds drew the same random approval id %q (about 2^-32); rerun", n, m[1])
+		}
 		r.pendingID = m[1]
 		r.holdIDs = append(r.holdIDs, m[1])
 	}
@@ -451,6 +479,20 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		st.check(r)
 	}
 	return reply
+}
+
+// optionType is the Discord option type for a claim value, as Discord would send it.
+func optionType(v any) discordgo.ApplicationCommandOptionType {
+	switch v.(type) {
+	case bool:
+		return discordgo.ApplicationCommandOptionBoolean
+	case int, int64:
+		return discordgo.ApplicationCommandOptionInteger
+	case float64:
+		return discordgo.ApplicationCommandOptionNumber
+	default:
+		return discordgo.ApplicationCommandOptionString
+	}
 }
 
 // requirePendingIntact asserts the pending request named by id (a placeholder
