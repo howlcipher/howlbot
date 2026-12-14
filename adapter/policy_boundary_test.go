@@ -449,11 +449,12 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 			t.Fatalf("step %d: a non-hold reply issued an approval id %q:\n%s", n, m[1], reply)
 		}
 		r.stepID = m[1]
-		// Approvals draws 32-bit random ids and has no id source to seed, and its
-		// insert overwrites on a collision, so two holds sharing an id (about 2^-32)
-		// cannot be told apart. Skip that run rather than flake.
+		// Approvals draws 32-bit random ids and has no id source to seed. Two holds
+		// in one run must get distinct ids: a repeated id fails, so a regression
+		// that reuses an id cannot pass. A genuine random collision (about 2^-32 per
+		// pair) would also fail; rerun if the message reports one.
 		if slices.Contains(r.holdIDs, m[1]) {
-			t.Skipf("step %d: two holds drew the same random approval id %q (about 2^-32); rerun", n, m[1])
+			t.Fatalf("step %d: two holds in one run issued the same approval id %q", n, m[1])
 		}
 		r.pendingID = m[1]
 		r.holdIDs = append(r.holdIDs, m[1])
