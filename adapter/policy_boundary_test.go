@@ -74,9 +74,10 @@ var (
 // offlineSession records the replies the adapter sends to Discord. It answers
 // interaction callbacks locally and refuses anything else.
 type offlineSession struct {
-	mu      sync.Mutex
-	replies []string
-	strays  []string // non-callback requests the adapter attempted (refused, but recorded)
+	mu       sync.Mutex
+	replies  []string
+	failNext bool     // answer callbacks with HTTP 500 (after recording the reply)
+	strays   []string // non-callback requests the adapter attempted (refused, but recorded)
 }
 
 func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -112,9 +113,13 @@ func (o *offlineSession) RoundTrip(req *http.Request) (*http.Response, error) {
 		// deferred or update-style acknowledgment is recorded as a failure.
 		o.strays = append(o.strays, fmt.Sprintf("callback response type %d, want %d", body.Type, discordgo.InteractionResponseChannelMessageWithSource))
 	}
+	status := http.StatusOK
+	if o.failNext {
+		status = http.StatusInternalServerError
+	}
 	o.mu.Unlock()
 	return &http.Response{
-		StatusCode: http.StatusOK,
+		StatusCode: status,
 		Body:       io.NopCloser(strings.NewReader("{}")),
 		Header:     make(http.Header),
 		Request:    req,
@@ -128,6 +133,12 @@ func (o *offlineSession) recordBad(why string) {
 	defer o.mu.Unlock()
 	o.replies = append(o.replies, "")
 	o.strays = append(o.strays, why)
+}
+
+func (o *offlineSession) setFail(v bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.failNext = v
 }
 
 func (o *offlineSession) count() int {
@@ -177,6 +188,8 @@ type boundaryStep struct {
 	wantDecision string
 	// wantReply substrings that must appear in the reply.
 	wantReply []string
+	// failReply makes the transport answer this step's reply with an HTTP 500.
+	failReply bool
 	// check, when set, inspects the run's state after the step.
 	check func(r *boundaryRun)
 }
@@ -190,9 +203,10 @@ type boundaryRun struct {
 	off       *offlineSession
 	clock     *time.Duration
 	dir       string
-	howlframe string // path of the real howlframe as resolved by exec.LookPath (may be relative to PATH entries)
-	pendingID string // approval id from the latest REQUIRE_APPROVAL reply, kept across steps
-	stepID    string // approval id found in the current step's reply only
+	howlframe string   // path of the real howlframe as resolved by exec.LookPath (may be relative to PATH entries)
+	holdIDs   []string // every id issued by a hold, in order: {id1}, {id2}
+	pendingID string   // approval id from the latest REQUIRE_APPROVAL reply, kept across steps
+	stepID    string   // approval id found in the current step's reply only
 }
 
 // lookHowlframe finds the real evaluator. Only "not found" may skip, and only
@@ -339,6 +353,15 @@ func (r *boundaryRun) resolve(s string) string {
 		}
 		s = strings.ReplaceAll(s, "{other}", other+r.pendingID[1:])
 	}
+	for k := 1; k <= 2; k++ {
+		ph := fmt.Sprintf("{id%d}", k)
+		if strings.Contains(s, ph) {
+			if len(r.holdIDs) < k {
+				r.t.Fatalf("%s used before %d holds", ph, k)
+			}
+			s = strings.ReplaceAll(s, ph, r.holdIDs[k-1])
+		}
+	}
 	return strings.ReplaceAll(s, "{id}", r.pendingID)
 }
 
@@ -381,7 +404,9 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	}}
 
 	before, strayBefore := r.off.count(), r.off.strayCount()
+	r.off.setFail(st.failReply)
 	r.bot.onInteractionCreate(r.s, i)
+	r.off.setFail(false)
 	replies := r.off.since(before)
 	// The adapter's only effect channel is Discord HTTP: src/howlbot.howl decides,
 	// and the handler dispatches an action by replying with "**Action executed:**"
@@ -403,6 +428,7 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 		}
 		r.stepID = m[1]
 		r.pendingID = m[1]
+		r.holdIDs = append(r.holdIDs, m[1])
 	}
 	if st.wantDecision == "REQUIRE_APPROVAL" && r.stepID == "" {
 		t.Fatalf("step %d: REQUIRE_APPROVAL reply carried no approval id:\n%s", n, reply)
@@ -427,25 +453,27 @@ func (r *boundaryRun) do(n int, st boundaryStep) string {
 	return reply
 }
 
-// requirePendingIntact asserts the run's pending request (r.pendingID) is still
+// requirePendingIntact asserts the pending request named by id (a placeholder
+// such as "{id}" or "{id1}") is still
 // stored, not held by a reservation, and unchanged: same requester, same command,
 // original creation time.
-func requirePendingIntact(requester, command string, created time.Time) func(r *boundaryRun) {
+func requirePendingIntact(idRef, requester, command string, created time.Time) func(r *boundaryRun) {
 	return func(r *boundaryRun) {
 		r.t.Helper()
+		id := r.resolve(idRef)
 		a := r.bot.approvals
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		req, ok := a.pending[r.pendingID]
+		req, ok := a.pending[id]
 		if !ok {
-			r.t.Fatalf("pending request %q was lost after the failed evaluation", r.pendingID)
+			r.t.Fatalf("pending request %q was lost after the step", id)
 		}
 		if req.requester != requester || req.command != command || !req.created.Equal(created) {
 			r.t.Fatalf("pending request %q changed: requester=%q command=%q created=%v, want requester=%q command=%q created=%v",
-				r.pendingID, req.requester, req.command, req.created, requester, command, created)
+				id, req.requester, req.command, req.created, requester, command, created)
 		}
 		if req.reservation != nil {
-			r.t.Fatalf("pending request %q is still reserved after the failed evaluation", r.pendingID)
+			r.t.Fatalf("pending request %q is still reserved after the step", id)
 		}
 	}
 }
@@ -542,6 +570,30 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 				wantReply: []string{"give the request id"}},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "ALLOW"},
 		}},
+		// README.md:52-54 "approves only that stored request": with two requests held,
+		// approving one executes and consumes only that one; the other stays stored
+		// intact and can be approved separately.
+		{"allow: approving one of two pending requests leaves the other intact", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id2}", wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."},
+				check:     requirePendingIntact("{id1}", idAdmin, "repo_release", clockBase)},
+			{user: idAdmin3, roles: adminRole, group: "repo", sub: "approve", approveID: "{id2}", wantDecision: "DENY",
+				wantReply: []string{"no pending request with that id"}},
+			{user: idAdmin3, roles: adminRole, group: "repo", sub: "approve", approveID: "{id1}", wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."}},
+		}},
+		// README.md:65-66 "Successful consumption is final even if sending the Discord
+		// response fails, so a response retry cannot authorize the operation twice."
+		// The transport answers the approval's reply with HTTP 500; replaying the id is refused.
+		{"refuse: an approval stays consumed when sending its reply fails", []boundaryStep{
+			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", failReply: true, wantDecision: "ALLOW",
+				wantReply: []string{"**Action executed:** Release executed."}},
+			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
+				wantReply: []string{"no pending request with that id"}},
+		}},
 		// README.md:53 "only once": a consumed approval cannot be used again.
 		{"refuse: an approval is consumed once", []boundaryStep{
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
@@ -570,7 +622,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				wantReply: []string{"Internal Error: Policy evaluation failed."},
-				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+				check:     requirePendingIntact("{id}", idAdmin, "repo_release", clockBase)},
 			// The original requester is still refused before a different administrator succeeds.
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
 				wantReply: []string{"you cannot approve your own request"}},
@@ -585,7 +637,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "malformed",
 				wantReply: []string{"Internal Error: Invalid policy decision format."},
-				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+				check:     requirePendingIntact("{id}", idAdmin, "repo_release", clockBase)},
 			// The original requester is still refused before a different administrator succeeds.
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
 				wantReply: []string{"you cannot approve your own request"}},
@@ -603,7 +655,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "missing",
 				advance:   23*time.Hour + 50*time.Minute,
 				wantReply: []string{"Internal Error: Policy evaluation failed."},
-				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+				check:     requirePendingIntact("{id}", idAdmin, "repo_release", clockBase)},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", advance: 11 * time.Minute,
 				wantDecision: "DENY", wantReply: []string{"no pending request with that id"}},
 		}},
@@ -613,7 +665,7 @@ func TestDocumentedPolicyBoundary(t *testing.T) {
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "release", wantDecision: "REQUIRE_APPROVAL"},
 			{user: idAdmin2, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", evaluator: "deny", wantDecision: "DENY",
 				wantReply: []string{"synthetic evaluator denial"},
-				check:     requirePendingIntact(idAdmin, "repo_release", clockBase)},
+				check:     requirePendingIntact("{id}", idAdmin, "repo_release", clockBase)},
 			// The original requester is still refused before a different administrator succeeds.
 			{user: idAdmin, roles: adminRole, group: "repo", sub: "approve", approveID: "{id}", wantDecision: "DENY",
 				wantReply: []string{"you cannot approve your own request"}},
