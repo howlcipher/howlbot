@@ -1,0 +1,51 @@
+name: Go tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      HOWLFRAME_VERSION: v0.4.0
+      # SHA-256 of howlframe_v0.4.0_linux_amd64.tar.gz, copied from the release's
+      # SHA256SUMS. Hard-coded on purpose: a checksum file downloaded at CI time
+      # is not an independent source for the pin.
+      HOWLFRAME_SHA256: 6aa07b7fee8da95cbd1b846168b6283e6a5f3f07ed235d7c06276dbe694bb63d
+    steps:
+      # actions/checkout v7.0.1 (same pinned commit as the placement check)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # actions/setup-go v5.6.0 (tag v5.6.0 resolves to commit 40f1582b2485089dde7abd97c1529aa768e1baff)
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: go.mod
+
+      - name: Install pinned HowlFrame
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/howlframe_${HOWLFRAME_VERSION}_linux_amd64.tar.gz"
+          bindir="${RUNNER_TEMP}/howlframe-bin"
+          url="https://github.com/howlcipher/howlframe/releases/download/${HOWLFRAME_VERSION}/howlframe_${HOWLFRAME_VERSION}_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" "$url"
+          printf '%s  %s\n' "$HOWLFRAME_SHA256" "$archive" | sha256sum -c -
+          mkdir -p "$bindir"
+          tar -xzf "$archive" -C "$bindir" howlframe
+          chmod 0755 "$bindir/howlframe"
+          echo "$bindir" >> "$GITHUB_PATH"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (policy-boundary tests must not skip)
+        env:
+          HOWLBOT_REQUIRE_HOWLFRAME: "1"
+        run: go test ./... -count=1

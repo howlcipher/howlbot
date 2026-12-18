@@ -20,8 +20,9 @@ package adapter
 //
 // howlframe must be on PATH. When it is absent the tests skip, unless
 // HOWLBOT_REQUIRE_HOWLFRAME=1 is set, which turns that skip into a failure. It is
-// for CI or local runs that must not skip; this repository's hosted CI currently
-// runs only the placement check, not these tests. exec.LookPath reports
+// for CI or local runs that must not skip; hosted CI (.github/workflows/test.yml)
+// sets it. Every howlframe-backed test in this repository follows the same rule.
+// exec.LookPath reports
 // ErrNotFound for a non-executable file as well as an absent one, so the env var
 // makes both fatal.
 
