@@ -40,7 +40,7 @@ HowlFrame (in `src/howlbot.howl`) evaluates this payload deterministically and o
 
 ### Tests
 
-`make test` runs `go test ./...`. Tests that need `howlframe` skip when it is not on PATH. Set `HOWLBOT_REQUIRE_HOWLFRAME=1` to make them fail instead. Hosted CI (`.github/workflows/test.yml`) runs `go vet` and the tests with that variable set and a pinned HowlFrame v0.4.0.
+`make test` runs `go test ./...`. Tests that need `howlframe` skip when it is not on PATH. Set `HOWLBOT_REQUIRE_HOWLFRAME=1` to make them fail instead. Hosted CI (`.github/workflows/test.yml`) runs `go vet`, then the tests with that variable set, against a pinned HowlFrame v0.4.0.
 
 ### Discord Permissions
 The bot requires:

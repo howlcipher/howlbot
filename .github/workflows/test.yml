@@ -19,7 +19,7 @@ jobs:
       # is not an independent source for the pin.
       HOWLFRAME_SHA256: 6aa07b7fee8da95cbd1b846168b6283e6a5f3f07ed235d7c06276dbe694bb63d
     steps:
-      # actions/checkout: same pinned commit as the placement check
+      # actions/checkout v7.0.1 (same pinned commit as the placement check)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
