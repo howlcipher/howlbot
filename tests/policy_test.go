@@ -3,6 +3,8 @@ package tests
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
 	"os/exec"
 	"testing"
 )
@@ -21,9 +23,18 @@ type Decision struct {
 }
 
 func runPolicy(t *testing.T, e Event) Decision {
+	t.Helper()
 	bin, err := exec.LookPath("howlframe")
 	if err != nil {
-		t.Skip("howlframe not in PATH, skipping policy tests")
+		// Same rule as adapter.lookHowlframe: only "not found" may skip, and
+		// HOWLBOT_REQUIRE_HOWLFRAME=1 turns that skip into a failure.
+		if !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("howlframe lookup failed: %v", err)
+		}
+		if os.Getenv("HOWLBOT_REQUIRE_HOWLFRAME") == "1" {
+			t.Fatalf("howlframe not in PATH and HOWLBOT_REQUIRE_HOWLFRAME=1: %v", err)
+		}
+		t.Skip("howlframe not in PATH, skipping policy tests (set HOWLBOT_REQUIRE_HOWLFRAME=1 to fail instead)")
 	}
 
 	args := []string{

@@ -27,10 +27,7 @@ func TestPolicyCommandMatchesThePolicyNames(t *testing.T) {
 // Every registered slash command, mapped as the adapter maps it, must reach a
 // branch of the HowlFrame policy rather than its "unknown command" default.
 func TestEverySlashCommandReachesAPolicyBranch(t *testing.T) {
-	bin, err := exec.LookPath("howlframe")
-	if err != nil {
-		t.Skip("howlframe not in PATH")
-	}
+	bin := lookHowlframe(t)
 	for _, top := range commands {
 		for _, opt := range top.Options {
 			command, approved := PolicyCommand(top.Name, opt.Name)
